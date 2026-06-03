@@ -103,5 +103,6 @@ Di sini Anda bisa mengatur:
 - Jangan biarkan token default. Ganti `setup_token` sebelum dipakai.
 - Batasi `setup_allowed_ips` hanya untuk komputer admin/operator.
 - Jangan unggah data sensitif ke repo publik.
-
+- Jika akan diunggah ke GitHub:
+  - Pertimbangkan untuk tidak memasukkan `storage/app.sqlite` dan folder `storage/uploads/` ke repository.
 

@@ -254,6 +254,16 @@ function set_cooldown_until(PDO $pdo, int $studentId, string $untilIso): void
     $stmt->execute([':u' => $untilIso, ':id' => $studentId]);
 }
 
+function normalize_header_key(string $v): string
+{
+    $v = str_replace("\xEF\xBB\xBF", '', $v);
+    $v = strtolower(trim($v));
+    $v = str_replace(['-', ' '], '_', $v);
+    $v = preg_replace('/_+/', '_', $v);
+    $v = preg_replace('/[^a-z0-9_]/', '', $v);
+    return trim($v, '_');
+}
+
 function parse_csv_upload(array $file): array
 {
     if (!isset($file['tmp_name']) || !is_uploaded_file($file['tmp_name'])) {
@@ -263,21 +273,32 @@ function parse_csv_upload(array $file): array
     if ($fh === false) {
         return ['ok' => false, 'error' => 'Gagal membaca file.'];
     }
+    $firstLine = fgets($fh);
+    $delimiter = ',';
+    if (is_string($firstLine)) {
+        $comma = substr_count($firstLine, ',');
+        $semi = substr_count($firstLine, ';');
+        $delimiter = $semi > $comma ? ';' : ',';
+    }
+    rewind($fh);
     $rows = [];
     $header = null;
-    while (($data = fgetcsv($fh, 0, ',')) !== false) {
+    while (($data = fgetcsv($fh, 0, $delimiter)) !== false) {
         if ($header === null) {
-            $header = array_map(static fn($v) => strtolower(trim((string)$v)), $data);
+            $header = array_map(static fn($v) => normalize_header_key((string)$v), $data);
             continue;
         }
         $row = [];
         foreach ($header as $i => $key) {
+            if ($key === '') {
+                continue;
+            }
             $row[$key] = isset($data[$i]) ? trim((string)$data[$i]) : '';
         }
         $rows[] = $row;
     }
     fclose($fh);
-    return ['ok' => true, 'rows' => $rows];
+    return ['ok' => true, 'rows' => $rows, 'delimiter' => $delimiter];
 }
 
 function normalize_compact(string $v): string
@@ -292,6 +313,57 @@ function validate_birthdate(string $birthdate): bool
     }
     $ts = strtotime($birthdate);
     return $ts !== false && $ts > 0;
+}
+
+function normalize_birthdate_to_iso(string $input): ?string
+{
+    $input = trim($input);
+    if ($input === '') {
+        return null;
+    }
+    if (validate_birthdate($input)) {
+        return $input;
+    }
+
+    $clean = strtolower($input);
+    $clean = str_replace(["\t", "\r", "\n"], ' ', $clean);
+    $clean = preg_replace('/\s+/', ' ', $clean);
+    $clean = str_replace(['/', '.', '-'], ' ', $clean);
+    $clean = preg_replace('/\s+/', ' ', $clean);
+    $parts = explode(' ', trim($clean));
+    if (count($parts) !== 3) {
+        return null;
+    }
+    [$d, $m, $y] = $parts;
+    if (!ctype_digit($d) || !ctype_digit($y)) {
+        return null;
+    }
+    $day = (int)$d;
+    $year = (int)$y;
+    if ($day < 1 || $day > 31 || $year < 1900 || $year > 2100) {
+        return null;
+    }
+
+    $months = [
+        'jan' => 1, 'januari' => 1, 'january' => 1,
+        'feb' => 2, 'februari' => 2, 'february' => 2, 'pebruari' => 2,
+        'mar' => 3, 'maret' => 3, 'march' => 3,
+        'apr' => 4, 'april' => 4,
+        'mei' => 5, 'may' => 5,
+        'jun' => 6, 'juni' => 6, 'june' => 6,
+        'jul' => 7, 'juli' => 7, 'july' => 7,
+        'agu' => 8, 'agustus' => 8, 'aug' => 8, 'august' => 8,
+        'sep' => 9, 'sept' => 9, 'september' => 9,
+        'okt' => 10, 'oct' => 10, 'oktober' => 10, 'october' => 10,
+        'nov' => 11, 'november' => 11,
+        'des' => 12, 'dec' => 12, 'desember' => 12, 'december' => 12,
+    ];
+    if (!isset($months[$m])) {
+        return null;
+    }
+    $month = $months[$m];
+    $iso = sprintf('%04d-%02d-%02d', $year, $month, $day);
+    return validate_birthdate($iso) ? $iso : null;
 }
 
 function student_id_by_nisn(PDO $pdo, string $nisn): ?int
@@ -311,7 +383,8 @@ function upsert_profile(PDO $pdo, int $studentId, string $name, string $birthpla
     if ($name === '' || $birthplace === '' || $birthdate === '' || $class === '') {
         throw new RuntimeException('Biodata tidak lengkap.');
     }
-    if (!validate_birthdate($birthdate)) {
+    $birthIso = normalize_birthdate_to_iso($birthdate);
+    if ($birthIso === null) {
         throw new RuntimeException('Tanggal lahir tidak valid.');
     }
 
@@ -328,7 +401,7 @@ function upsert_profile(PDO $pdo, int $studentId, string $name, string $birthpla
         ':id' => $studentId,
         ':name' => $name,
         ':birthplace' => $birthplace,
-        ':birthdate' => $birthdate,
+        ':birthdate' => $birthIso,
         ':class' => $class,
         ':submitted_at' => gmdate('c'),
     ]);
@@ -431,6 +504,13 @@ function base_layout(array $config, ?array $flash, string $title, string $bodyHt
         .result.no{border-color:rgba(255,107,107,.55)}
         .result h2{margin:0 0 8px;font-size:22px}
         .small{font-size:13px;color:var(--muted);line-height:1.6}
+        .tbl{width:100%;border-collapse:separate;border-spacing:0;overflow:hidden;border:1px solid var(--line);border-radius:14px;background:rgba(0,0,0,.16)}
+        .tbl th,.tbl td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:left;font-size:13px;vertical-align:top}
+        .tbl th{color:var(--muted);font-weight:700;background:rgba(255,255,255,.06)}
+        .tbl tr:last-child td{border-bottom:none}
+        .tbl th.namecol,.tbl td.namecol{min-width:320px;white-space:normal}
+        .nowrap{white-space:nowrap}
+        .right{text-align:right}
         .print-wrap{max-width:900px;margin:0 auto;padding:22px}
         .paper{background:#fff;color:#111;border-radius:10px;padding:28px;border:1px solid #ddd}
         .paper h1{margin:0 0 8px;font-size:22px}
@@ -536,6 +616,16 @@ if ($page === 'setup_import') {
 
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $mode = $_POST['mode'] ?? 'csv';
+        if ($mode === 'clear_students') {
+            try {
+                $pdo->exec('DELETE FROM students');
+                $pdo->exec('DELETE FROM sqlite_sequence WHERE name IN ("students","profiles")');
+                set_flash('success', 'Data siswa berhasil dikosongkan.');
+            } catch (Throwable $e) {
+                set_flash('error', 'Gagal mengosongkan data siswa.');
+            }
+            redirect_to('?p=setup_import&token=' . urlencode($token));
+        }
         if ($mode === 'single') {
             $nisn = (string)($_POST['nisn'] ?? '');
             $nis = (string)($_POST['nis'] ?? '');
@@ -564,32 +654,53 @@ if ($page === 'setup_import') {
                 redirect_to('?p=setup_import&token=' . urlencode($token));
             }
             $rows = $parsed['rows'];
-            $ok = 0;
-            $fail = 0;
+            $okStudents = 0;
+            $failStudents = 0;
+            $okProfiles = 0;
+            $skipProfiles = 0;
+            $failProfiles = 0;
             foreach ($rows as $r) {
                 $nisn = (string)($r['nisn'] ?? $r['user'] ?? $r['userid'] ?? '');
                 $nis = (string)($r['nis'] ?? $r['password'] ?? '');
                 $status = (string)($r['status'] ?? '');
                 if ($nisn === '' || $nis === '' || $status === '') {
-                    $fail++;
+                    $failStudents++;
                     continue;
                 }
                 try {
                     upsert_student($pdo, $nisn, $nis, $status);
-                    $id = student_id_by_nisn($pdo, normalize_compact($nisn));
-                    $name = (string)($r['name'] ?? $r['nama'] ?? '');
-                    $birthplace = (string)($r['birthplace'] ?? $r['tempat_lahir'] ?? $r['tempat'] ?? '');
-                    $birthdate = (string)($r['birthdate'] ?? $r['tanggal_lahir'] ?? $r['tgl_lahir'] ?? '');
-                    $class = (string)($r['class'] ?? $r['kelas'] ?? '');
-                    if ($id !== null && trim($name) !== '' && trim($birthplace) !== '' && trim($birthdate) !== '' && trim($class) !== '') {
-                        upsert_profile($pdo, $id, $name, $birthplace, $birthdate, $class);
-                    }
-                    $ok++;
+                    $okStudents++;
                 } catch (Throwable $e) {
-                    $fail++;
+                    $failStudents++;
+                    continue;
+                }
+
+                $id = student_id_by_nisn($pdo, normalize_compact($nisn));
+                if ($id === null) {
+                    continue;
+                }
+                $name = (string)($r['name'] ?? $r['nama'] ?? '');
+                $birthplace = (string)($r['birthplace'] ?? $r['tempat_lahir'] ?? $r['tempat'] ?? '');
+                $birthdate = (string)($r['birthdate'] ?? $r['tanggal_lahir'] ?? $r['tgl_lahir'] ?? '');
+                $class = (string)($r['class'] ?? $r['kelas'] ?? '');
+                if (trim($name) === '' || trim($birthplace) === '' || trim($birthdate) === '' || trim($class) === '') {
+                    $skipProfiles++;
+                    continue;
+                }
+                try {
+                    upsert_profile($pdo, $id, $name, $birthplace, $birthdate, $class);
+                    $okProfiles++;
+                } catch (Throwable $e) {
+                    $failProfiles++;
                 }
             }
-            set_flash('success', 'Import selesai. Berhasil: ' . $ok . ' | Gagal: ' . $fail);
+            $delim = isset($parsed['delimiter']) ? (string)$parsed['delimiter'] : ',';
+            set_flash(
+                'success',
+                'Import selesai. Akun: berhasil ' . $okStudents . ', gagal ' . $failStudents
+                . ' | Biodata: berhasil ' . $okProfiles . ', gagal ' . $failProfiles . ', dilewati ' . $skipProfiles
+                . ' | Pemisah: ' . ($delim === ';' ? 'titik koma (;)' : 'koma (,)')
+            );
             redirect_to('?p=setup_import&token=' . urlencode($token));
         }
     }
@@ -603,6 +714,11 @@ if ($page === 'setup_import') {
         </div>
         <div class="row" style="justify-content:flex-start;margin-top:12px">
             <a class="btn secondary" href="?p=instansi&token=' . h(urlencode($token)) . '">Setting Identitas Sekolah</a>
+            <a class="btn secondary" href="?p=students&token=' . h(urlencode($token)) . '">Daftar Siswa</a>
+            <form method="post" style="margin:0" onsubmit="return confirm(\'Yakin mengosongkan semua data siswa?\\n\\nTindakan ini akan menghapus seluruh akun siswa dan biodata.\')">
+                <input type="hidden" name="mode" value="clear_students">
+                <button class="btn danger" type="submit">Kosongkan Data</button>
+            </form>
         </div>
         <div class="result" style="margin-top:16px">
             <h2>Import CSV</h2>
@@ -671,6 +787,364 @@ if ($page === 'setup_import') {
         </div>
     ';
     base_layout($config, $flash, 'Setup', $body, $uiBrand, $uiSubtitle);
+    exit;
+}
+
+if ($page === 'students') {
+    require_admin($config);
+    $token = (string)($_GET['token'] ?? '');
+
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $mode = isset($_POST['mode']) ? (string)$_POST['mode'] : '';
+        if ($mode === 'delete_student') {
+            $id = isset($_POST['id']) ? (int)$_POST['id'] : 0;
+            if ($id > 0) {
+                try {
+                    $stmt = $pdo->prepare('DELETE FROM students WHERE id = :id');
+                    $stmt->execute([':id' => $id]);
+                    set_flash('success', 'Data siswa berhasil dihapus.');
+                } catch (Throwable $e) {
+                    set_flash('error', 'Gagal menghapus data siswa.');
+                }
+            }
+            redirect_to('?p=students&token=' . urlencode($token));
+        }
+    }
+
+    $q = isset($_GET['q']) ? trim((string)$_GET['q']) : '';
+    $status = isset($_GET['status']) ? strtoupper(trim((string)$_GET['status'])) : '';
+    $biodata = isset($_GET['biodata']) ? trim((string)$_GET['biodata']) : '';
+
+    $pageNum = isset($_GET['page']) ? (int)$_GET['page'] : 1;
+    if ($pageNum < 1) {
+        $pageNum = 1;
+    }
+    $limit = 50;
+    $offset = ($pageNum - 1) * $limit;
+
+    $where = [];
+    $params = [];
+    if ($q !== '') {
+        $where[] = '(s.nisn LIKE :q OR p.name LIKE :q OR p.class LIKE :q)';
+        $params[':q'] = '%' . $q . '%';
+    }
+    if ($status === 'LULUS' || $status === 'TIDAK') {
+        $where[] = 's.status = :status';
+        $params[':status'] = $status;
+    }
+    if ($biodata === 'ada') {
+        $where[] = 'p.student_id IS NOT NULL';
+    } elseif ($biodata === 'belum') {
+        $where[] = 'p.student_id IS NULL';
+    }
+    $whereSql = $where ? ('WHERE ' . implode(' AND ', $where)) : '';
+
+    $countStmt = $pdo->prepare('
+        SELECT COUNT(*) AS c
+        FROM students s
+        LEFT JOIN profiles p ON p.student_id = s.id
+        ' . $whereSql . '
+    ');
+    $countStmt->execute($params);
+    $total = (int)($countStmt->fetch()['c'] ?? 0);
+
+    $stmt = $pdo->prepare('
+        SELECT
+            s.id,
+            s.nisn,
+            s.status,
+            s.created_at,
+            s.cooldown_until,
+            p.name,
+            p.class,
+            p.activated_at
+        FROM students s
+        LEFT JOIN profiles p ON p.student_id = s.id
+        ' . $whereSql . '
+        ORDER BY s.nisn ASC
+        LIMIT :limit OFFSET :offset
+    ');
+    foreach ($params as $k => $v) {
+        $stmt->bindValue($k, $v, PDO::PARAM_STR);
+    }
+    $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+    $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+    $stmt->execute();
+    $rows = $stmt->fetchAll();
+
+    $baseQuery = [
+        'p' => 'students',
+        'token' => $token,
+    ];
+    if ($q !== '') {
+        $baseQuery['q'] = $q;
+    }
+    if ($status !== '') {
+        $baseQuery['status'] = $status;
+    }
+    if ($biodata !== '') {
+        $baseQuery['biodata'] = $biodata;
+    }
+
+    $prevUrl = null;
+    $nextUrl = null;
+    if ($pageNum > 1) {
+        $prevQuery = $baseQuery;
+        $prevQuery['page'] = $pageNum - 1;
+        $prevUrl = '?' . http_build_query($prevQuery);
+    }
+    if (($offset + $limit) < $total) {
+        $nextQuery = $baseQuery;
+        $nextQuery['page'] = $pageNum + 1;
+        $nextUrl = '?' . http_build_query($nextQuery);
+    }
+
+    $rowsHtml = '';
+    $rowNo = $offset + 1;
+    foreach ($rows as $r) {
+        $id = isset($r['id']) ? (int)$r['id'] : 0;
+        $name = isset($r['name']) ? (string)$r['name'] : '';
+        $class = isset($r['class']) ? (string)$r['class'] : '';
+        $activatedAt = isset($r['activated_at']) ? trim((string)$r['activated_at']) : '';
+        $cooldownUntil = isset($r['cooldown_until']) ? trim((string)$r['cooldown_until']) : '';
+        $editUrl = '?p=student_edit&token=' . urlencode($token) . '&id=' . urlencode((string)$id);
+        $deleteForm = '
+            <form method="post" style="display:inline" onsubmit="return confirm(\'Yakin hapus data siswa ini?\')">
+                <input type="hidden" name="mode" value="delete_student">
+                <input type="hidden" name="id" value="' . h((string)$id) . '">
+                <button class="btn danger" type="submit" style="padding:8px 10px;border-radius:10px">Delete</button>
+            </form>
+        ';
+        $actionsHtml = '<a class="btn secondary" href="' . h($editUrl) . '" style="padding:8px 10px;border-radius:10px">Edit</a> ' . $deleteForm;
+        $rowsHtml .= '<tr>'
+            . '<td class="nowrap right">' . h((string)$rowNo) . '</td>'
+            . '<td class="nowrap">' . h((string)$r['nisn']) . '</td>'
+            . '<td class="namecol">' . h($name) . '</td>'
+            . '<td class="nowrap">' . h($class) . '</td>'
+            . '<td class="nowrap">' . h((string)$r['status']) . '</td>'
+            . '<td class="nowrap">' . ($name !== '' ? 'ADA' : 'BELUM') . '</td>'
+            . '<td class="nowrap">' . h($activatedAt !== '' ? date('d-m-Y H:i', strtotime($activatedAt)) : '-') . '</td>'
+            . '<td class="nowrap">' . h($cooldownUntil !== '' ? date('d-m-Y H:i', strtotime($cooldownUntil)) : '-') . '</td>'
+            . '<td class="nowrap">' . $actionsHtml . '</td>'
+            . '</tr>';
+        $rowNo++;
+    }
+    if ($rowsHtml === '') {
+        $rowsHtml = '<tr><td colspan="8" class="center">Tidak ada data.</td></tr>';
+    }
+
+    $filters = '
+        <form method="get" style="margin-top:12px">
+            <input type="hidden" name="p" value="students">
+            <input type="hidden" name="token" value="' . h($token) . '">
+            <div class="grid">
+                <div>
+                    <label>Cari (NISN/Nama/Kelas)</label>
+                    <input name="q" value="' . h($q) . '" placeholder="contoh: 123... / SANTOSO / IX-1">
+                </div>
+                <div>
+                    <label>Status</label>
+                    <select name="status">
+                        <option value=""' . ($status === '' ? ' selected' : '') . '>Semua</option>
+                        <option value="LULUS"' . ($status === 'LULUS' ? ' selected' : '') . '>LULUS</option>
+                        <option value="TIDAK"' . ($status === 'TIDAK' ? ' selected' : '') . '>TIDAK</option>
+                    </select>
+                </div>
+                <div>
+                    <label>Biodata</label>
+                    <select name="biodata">
+                        <option value=""' . ($biodata === '' ? ' selected' : '') . '>Semua</option>
+                        <option value="ada"' . ($biodata === 'ada' ? ' selected' : '') . '>ADA</option>
+                        <option value="belum"' . ($biodata === 'belum' ? ' selected' : '') . '>BELUM</option>
+                    </select>
+                </div>
+                <div>
+                    <label>&nbsp;</label>
+                    <div class="row" style="justify-content:flex-start;margin-top:0">
+                        <button class="btn" type="submit">Terapkan</button>
+                        <a class="btn secondary" href="?p=students&token=' . h(urlencode($token)) . '">Reset</a>
+                    </div>
+                </div>
+            </div>
+        </form>
+    ';
+
+    $pager = '<div class="row" style="justify-content:space-between;margin-top:14px">'
+        . '<div class="hint">Total: <strong>' . h((string)$total) . '</strong> | Halaman: <strong>' . h((string)$pageNum) . '</strong></div>'
+        . '<div class="row" style="margin-top:0">'
+        . ($prevUrl ? '<a class="btn secondary" href="' . h($prevUrl) . '">Sebelumnya</a>' : '<button class="btn secondary" disabled>Sebelumnya</button>')
+        . ($nextUrl ? '<a class="btn secondary" href="' . h($nextUrl) . '">Berikutnya</a>' : '<button class="btn secondary" disabled>Berikutnya</button>')
+        . '</div></div>';
+
+    $body = '
+        <style>.card{max-width:1200px}</style>
+        <div class="row" style="justify-content:flex-start">
+            <a class="btn secondary" href="?p=setup_import&token=' . h(urlencode($token)) . '">Kembali</a>
+            <a class="btn secondary" href="?p=instansi&token=' . h(urlencode($token)) . '">Setting Identitas Sekolah</a>
+        </div>
+        <h2 style="margin:14px 0 6px">Daftar Siswa</h2>
+        <div class="hint">Data ditampilkan dari database SQLite. NIS tidak ditampilkan di halaman ini.</div>
+        ' . $filters . '
+        <div style="margin-top:14px">
+            <table class="tbl">
+                <thead>
+                    <tr>
+                        <th class="nowrap right">No</th>
+                        <th class="nowrap">NISN</th>
+                        <th class="namecol">Nama</th>
+                        <th class="nowrap">Kelas</th>
+                        <th class="nowrap">Status</th>
+                        <th class="nowrap">Biodata</th>
+                        <th class="nowrap">Mulai Hitung</th>
+                        <th class="nowrap">Cooldown</th>
+                        <th class="nowrap">Aksi</th>
+                    </tr>
+                </thead>
+                <tbody>' . $rowsHtml . '</tbody>
+            </table>
+        </div>
+        ' . $pager . '
+    ';
+    base_layout($config, $flash, 'Daftar Siswa', $body, $uiBrand, $uiSubtitle);
+    exit;
+}
+
+if ($page === 'student_edit') {
+    require_admin($config);
+    $token = (string)($_GET['token'] ?? '');
+    $id = isset($_GET['id']) ? (int)$_GET['id'] : 0;
+    if ($id <= 0) {
+        http_response_code(404);
+        echo 'Halaman tidak ditemukan.';
+        exit;
+    }
+
+    $stmt = $pdo->prepare('
+        SELECT
+            s.id,
+            s.nisn,
+            s.status,
+            p.name,
+            p.birthplace,
+            p.birthdate,
+            p.class
+        FROM students s
+        LEFT JOIN profiles p ON p.student_id = s.id
+        WHERE s.id = :id
+        LIMIT 1
+    ');
+    $stmt->execute([':id' => $id]);
+    $row = $stmt->fetch();
+    if (!$row) {
+        http_response_code(404);
+        echo 'Halaman tidak ditemukan.';
+        exit;
+    }
+
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        try {
+            $nisn = normalize_compact((string)($_POST['nisn'] ?? ''));
+            $nis = normalize_compact((string)($_POST['nis'] ?? ''));
+            $status = strtoupper(trim((string)($_POST['status'] ?? '')));
+
+            if ($nisn === '') {
+                throw new RuntimeException('NISN wajib diisi.');
+            }
+            if ($status !== 'LULUS' && $status !== 'TIDAK') {
+                throw new RuntimeException('Status harus LULUS atau TIDAK.');
+            }
+
+            $pdo->beginTransaction();
+
+            $dup = $pdo->prepare('SELECT id FROM students WHERE nisn = :nisn AND id != :id');
+            $dup->execute([':nisn' => $nisn, ':id' => $id]);
+            if ($dup->fetch()) {
+                throw new RuntimeException('NISN sudah digunakan siswa lain.');
+            }
+
+            if ($nis !== '') {
+                $hash = password_hash($nis, PASSWORD_DEFAULT);
+                $u = $pdo->prepare('UPDATE students SET nisn = :nisn, nis_plain = :nis, nis_hash = :hash, status = :status WHERE id = :id');
+                $u->execute([':nisn' => $nisn, ':nis' => $nis, ':hash' => $hash, ':status' => $status, ':id' => $id]);
+            } else {
+                $u = $pdo->prepare('UPDATE students SET nisn = :nisn, status = :status WHERE id = :id');
+                $u->execute([':nisn' => $nisn, ':status' => $status, ':id' => $id]);
+            }
+
+            $name = trim((string)($_POST['name'] ?? ''));
+            $birthplace = trim((string)($_POST['birthplace'] ?? ''));
+            $birthdate = trim((string)($_POST['birthdate'] ?? ''));
+            $class = trim((string)($_POST['class'] ?? ''));
+
+            if ($name !== '' || $birthplace !== '' || $birthdate !== '' || $class !== '') {
+                if ($name === '' || $birthplace === '' || $birthdate === '' || $class === '') {
+                    throw new RuntimeException('Biodata harus diisi lengkap.');
+                }
+                upsert_profile($pdo, $id, $name, $birthplace, $birthdate, $class);
+            }
+
+            $pdo->commit();
+            set_flash('success', 'Data siswa berhasil diperbarui.');
+            redirect_to('?p=students&token=' . urlencode($token));
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            set_flash('error', $e->getMessage());
+            redirect_to('?p=student_edit&token=' . urlencode($token) . '&id=' . urlencode((string)$id));
+        }
+    }
+
+    $body = '
+        <div class="row" style="justify-content:flex-start">
+            <a class="btn secondary" href="?p=students&token=' . h(urlencode($token)) . '">Kembali</a>
+        </div>
+        <h2 style="margin:14px 0 6px">Edit Siswa</h2>
+        <form method="post" style="margin-top:12px">
+            <div class="grid">
+                <div>
+                    <label>NISN</label>
+                    <input name="nisn" value="' . h((string)$row['nisn']) . '" required>
+                </div>
+                <div>
+                    <label>NIS (Password)</label>
+                    <input name="nis" placeholder="Kosongkan jika tidak diubah">
+                </div>
+                <div>
+                    <label>Status</label>
+                    <select name="status">
+                        <option value="LULUS"' . ((string)$row['status'] === 'LULUS' ? ' selected' : '') . '>LULUS</option>
+                        <option value="TIDAK"' . ((string)$row['status'] === 'TIDAK' ? ' selected' : '') . '>TIDAK</option>
+                    </select>
+                </div>
+                <div>
+                    <label>&nbsp;</label>
+                    <div class="hint">Mengubah NIS akan mengganti password login siswa.</div>
+                </div>
+                <div>
+                    <label>Nama</label>
+                    <input name="name" value="' . h((string)($row['name'] ?? '')) . '">
+                </div>
+                <div>
+                    <label>Kelas</label>
+                    <input name="class" value="' . h((string)($row['class'] ?? '')) . '">
+                </div>
+                <div>
+                    <label>Tempat Lahir</label>
+                    <input name="birthplace" value="' . h((string)($row['birthplace'] ?? '')) . '">
+                </div>
+                <div>
+                    <label>Tanggal Lahir</label>
+                    <input name="birthdate" type="date" value="' . h((string)($row['birthdate'] ?? '')) . '">
+                </div>
+            </div>
+            <div class="row" style="justify-content:flex-start">
+                <button class="btn" type="submit">Simpan</button>
+                <a class="btn secondary" href="?p=students&token=' . h(urlencode($token)) . '">Batal</a>
+            </div>
+        </form>
+    ';
+    base_layout($config, $flash, 'Edit Siswa', $body, $uiBrand, $uiSubtitle);
     exit;
 }
 
@@ -1269,13 +1743,14 @@ if ($page === 'print') {
         <tr><td class="key">NIS</td><td>' . h($nisDisplay) . '</td></tr>
         <tr><td class="key">Dinyatakan</td><td><strong>LULUS</strong></td></tr>
     </table>';
-    $sigHtml = $instSig !== '' ? '<img class="sigimg" src="' . h($instSig) . '" alt="Tanda tangan">' : '';
+    $sigHtml = '';
     $stampHtml = $instStamp !== '' ? '<img class="stampimg" src="' . h($instStamp) . '" alt="Stempel">' : '';
     $headName = trim((string)$instHead);
     $nipLine = $instNip !== '' ? 'NIP: ' . h($instNip) : 'NIP:';
+    $signDateDisplay = '02 Juni 2026';
     echo '<div class="stamp">
         <div class="box">
-            <div class="place-date">' . h($instCity) . ', ' . h($announceDateDisplay) . '</div>
+            <div class="place-date">' . h($instCity) . ', ' . h($signDateDisplay) . '</div>
             <div class="role">Kepala ' . h($instSchool) . '</div>
             <div class="sigarea">' . $stampHtml . $sigHtml . '</div>
             <div class="line"><span class="nameuline">' . h($headName) . '</span></div>
